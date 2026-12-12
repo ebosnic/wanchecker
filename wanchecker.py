@@ -233,71 +233,216 @@ def csv_text(rows, tz):
     return buf.getvalue()
 
 
-def chart(rows, metric, label, start, end, tz, scale=None):
-    values = [(r["timestamp"], r[metric]) for r in rows if metric in r]
+def chart(rows, metric, label, start, end, tz, scale=None, threshold=None):
+    values = sorted((r["timestamp"], r[metric]) for r in rows if metric in r)
     if not values:
-        return ""
-    top = scale or max(1, max(v for _, v in values))
-    dots = []
-    for ts, value in values:
-        x = 54 + 690*(ts-start)/max(1,end-start)
-        y = 190 - 160*min(value/top, 1)
-        dots.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="2.6"><title>{esc(stamp(ts,tz))} — {value:.2f}</title></circle>')
-    return (f'<figure><figcaption>{esc(label)}</figcaption><svg viewBox="0 0 760 220" role="img" '
-            f'aria-label="{esc(label)}"><path d="M54 30V190H744" fill="none" stroke="#8290a0"/>'
-            f'<text x="0" y="35">{top:.1f}</text><text x="20" y="190">0</text>'
-            f'<text x="54" y="212">{esc(stamp(start,tz)[11:16])}</text>'
-            f'<text x="704" y="212">{esc(stamp(end,tz)[11:16])}</text>'
-            + "".join(dots) + "</svg></figure>")
+        return '<p class="muted">No valid observations.</p>'
+    top = scale or max(.01, max(v for _,v in values)*1.08, (threshold or 0)*1.1)
+    def x(t):
+        return 60+680*(t-start)/max(1,end-start)
+    def y(v):
+        return 166-140*min(v/top,1)
+    parts=[]
+    for i in range(5):
+        v=top*i/4
+        parts.append(f'<path class="gridline" d="M60 {y(v):.2f}H740"/><text x="52" y="{y(v)+4:.2f}" text-anchor="end">{v:.3g}</text>')
+    for i in range(7):
+        t=start+(end-start)*i/6
+        tick="24:00" if i==6 else datetime.fromtimestamp(t,tz).strftime("%H:%M")
+        parts.append(f'<path class="gridline" d="M{x(t):.2f} 26V166"/><text x="{x(t):.2f}" y="189" text-anchor="middle">{tick}</text>')
+    if threshold is not None and threshold<=top:
+        parts.append(f'<path class="threshold" d="M60 {y(threshold):.2f}H740"/>')
+    for ts,v in values:
+        alert=(metric=="loss_pct" and v>0 or threshold is not None and
+               (v<threshold if metric in ("download_mbps","upload_mbps") else v>=threshold))
+        cls="alert" if alert else "sample"
+        parts.append(f'<circle class="{cls}" cx="{x(ts):.2f}" cy="{y(v):.2f}" r="{3.2 if alert else 2.1}"><title>{esc(stamp(ts,tz))} · {v:.3g}</title></circle>')
+    note=f" · reference {threshold:g}" if threshold is not None else ""
+    return f'<figure><figcaption>{esc(label)}<small>{len(values)} valid samples{note}</small></figcaption><svg viewBox="0 0 770 200" role="img" aria-label="{esc(label)}">'+"".join(parts)+"</svg></figure>"
 
 
-def page(title, body):
+def diagnostic_config(cfg):
+    raw=cfg.get("diagnostics",{})
+    if not isinstance(raw,dict):
+        raw={}
+    def ref(key):
+        v=raw.get(key)
+        return v if valid(v) else None
+    return {"service":str(raw.get("service","Internet connection"))[:120],
+            "gateway":raw.get("gateway_label"),"isp":raw.get("isp_hop_label"),
+            "latency":ref("high_rtt_ms") or 100,
+            "dl":ref("reference_download_mbps"),"ul":ref("reference_upload_mbps")}
+
+
+def assess(rows,cfg):
+    d=diagnostic_config(cfg)
+    targets={}
+    for name in sorted({r["target"] for r in rows if r["kind"]=="ping"}):
+        group=[r for r in rows if r["kind"]=="ping" and r["target"]==name]
+        vals=[r["rtt_ms"] for r in group if "rtt_ms" in r]
+        loss=[r["loss_pct"] for r in group if "loss_pct" in r]
+        targets[name]={"n":len(group),"valid":len(vals),"median":statistics.median(vals) if vals else None,
+                       "p95":p95(vals),"high":sum(v>=d["latency"] for v in vals),
+                       "loss_n":len(loss),"events":sum(v>0 for v in loss),"peak":max(loss) if loss else None}
+    speeds={}
+    for method in sorted({r["target"] for r in rows if r["kind"]=="speed"}):
+        group=[r for r in rows if r["kind"]=="speed" and r["target"]==method]
+        good=[r for r in group if r.get("rc")==0 and "download_mbps" in r and "upload_mbps" in r]
+        s={"attempts":len(group),"valid":len(good)}
+        for key,ref in (("download_mbps",d["dl"]),("upload_mbps",d["ul"])):
+            vals=[r[key] for r in good]
+            s[key]={"median":statistics.median(vals) if vals else None,"n":len(vals),
+                    "below":sum(v<ref for v in vals) if ref is not None else None,"ref":ref}
+        loaded=[r[k] for r in good for k in ("loaded_download_max_ms","loaded_upload_max_ms") if k in r]
+        s["loaded_peak"]=max(loaded) if loaded else None
+        speeds[method]=s
+    https=[r for r in rows if r["kind"]=="https"]
+    fails=sum(r.get("rc")!=0 or not r.get("http_status") for r in https)
+    flags=any(v["high"] or v["events"] for v in targets.values()) or bool(fails) or any(
+        (s[k]["below"] or 0)>0 for s in speeds.values() for k in ("download_mbps","upload_mbps"))
+    return d,targets,speeds,flags
+
+
+def card(title,value,note,tone="neutral"):
+    return f'<article class="kpi {tone}"><span>{esc(title)}</span><strong>{esc(value)}</strong><small>{esc(note)}</small></article>'
+
+
+def diagnosis(rows,cfg):
+    d,targets,speeds,flags=assess(rows,cfg)
+    gateway=targets.get(d["gateway"],{})
+    isp=targets.get(d["isp"],{})
+    other={k:v for k,v in targets.items() if k!=d["gateway"] and v["p95"] is not None}
+    worst=max(other,key=lambda k:other[k]["p95"]) if other else None
+    losses={k:v for k,v in targets.items() if k!=d["gateway"] and v["peak"] is not None}
+    loss_name=max(losses,key=lambda k:losses[k]["peak"]) if losses else None
+    local_good=(gateway.get("valid",0)>0 and gateway.get("valid")==gateway.get("n")
+                and gateway.get("loss_n")==gateway.get("n") and gateway.get("peak")==0
+                and gateway.get("p95",999)<=5)
+    evidence=any(v["valid"] or v["loss_n"] for v in targets.values()) or any(s["valid"] for s in speeds.values()) or any(r["kind"]=="https" and r.get("rc")==0 and r.get("http_status") for r in rows)
+    status=("Connection degradation observed" if flags else "No threshold breach observed in available samples" if evidence else "Insufficient measurement data")
+    findings=[]
+    if local_good:
+        findings.append("Local gateway responses stable in this window: p95 ≤ 5 ms, no observed packet loss.")
+    if isp.get("high"):
+        findings.append(f"Configured ISP hop: {isp['high']}/{isp['valid']} RTT samples at or above {d['latency']:g} ms.")
+    if worst:
+        v=other[worst]
+        findings.append(f"{worst}: p95 RTT {number(v['p95'])} ms; {v['high']}/{v['valid']} elevated samples.")
+    if loss_name and losses[loss_name]["events"]:
+        v=losses[loss_name]
+        findings.append(f"{loss_name}: loss in {v['events']}/{v['loss_n']} observed cycles; worst {number(v['peak'])}%.")
+    https=[r for r in rows if r["kind"]=="https"]
+    fails=sum(r.get("rc")!=0 or not r.get("http_status") for r in https)
+    if fails:
+        findings.append(f"HTTPS: {fails}/{len(https)} transport failures (not proof of an access outage).")
+    for method,s in speeds.items():
+        for key,label in (("download_mbps","Download"),("upload_mbps","Upload")):
+            v=s[key]
+            if v["below"]:
+                findings.append(f"{method}: {v['below']}/{v['n']} valid {label.lower()} samples below {v['ref']:g} Mbps reference.")
+    cards=[card("Local gateway · p95",number(gateway.get("p95"))+" ms",
+                f"{gateway.get('valid',0)} valid RTT samples","good" if local_good else "neutral"),
+           card("ISP hop · median",number(isp.get("median"))+" ms",
+                f"{isp.get('high',0)}/{isp.get('valid',0)} elevated samples","bad" if isp.get("high") else "neutral"),
+           card("External RTT · worst p95",number(other[worst]["p95"] if worst else None)+" ms",
+                worst or "No data","bad" if worst and other[worst]["p95"]>=d["latency"] else "neutral"),
+           card("External packet loss · peak",number(losses[loss_name]["peak"] if loss_name else None)+"%",
+                loss_name or "No data","bad" if loss_name and losses[loss_name]["peak"]>0 else "neutral")]
+    rak_valid=sum(s["valid"] for k,s in speeds.items() if k.startswith("RAK"))
+    findings.append(f"{rak_valid} stored RAK result(s); regulatory acceptance unverified." if rak_valid else "No valid RAK throughput result in this window.")
+    return (f'<section class="status {"degraded" if flags else "neutral"}"><div class="eyebrow">DIAGNOSTIC ASSESSMENT · {esc(d["service"])}</div>'
+            f'<h2>{esc(status)}</h2><p>Independent observations, not a certified line test or determination of ISP fault.</p></section>'
+            +'<div class="kpis">'+"".join(cards)+"</div>"
+            +'<section><h2>What the measurements show</h2><ul>'
+            +"".join(f'<li>{esc(f)}</li>' for f in findings)
+            +'</ul><p class="muted">Elevated RTT or packet loss can occur at several points in the network. Direct DSL synchronization, SNR, attenuation, CRC/FEC and retrain counters are not collected. For DSL service, request provider investigation of the access line and aggregation path; avoid router changes without coordination.</p></section>')
+
+
+def throughput(rows,cfg):
+    _,_,speeds,_=assess(rows,cfg)
+    body=['<section><h2>Throughput evidence</h2><p class="muted">Historical supplementary tests are not official RAK measurements. Configured package references are not verified individual contract limits.</p>']
+    if not speeds:
+        body.append('<p class="muted">No throughput attempts recorded. Diagnostic probes do not measure bandwidth.</p>')
+    for method,s in speeds.items():
+        body.append(f'<h3>{esc(method)}</h3><p>{s["valid"]}/{s["attempts"]} attempts returned valid download and upload. Failed attempts are not zero throughput.</p><div class="kpis">')
+        for key,label in (("download_mbps","Download"),("upload_mbps","Upload")):
+            v=s[key]
+            note=f'{v["below"]}/{v["n"]} below {v["ref"]:g} Mbps reference' if v["ref"] is not None else f'{v["n"]} valid samples; no reference configured'
+            body.append(card(label+" · median",number(v["median"])+" Mbps",note,"bad" if v["below"] else "neutral"))
+        body.append(card("Loaded latency · peak",number(s["loaded_peak"])+" ms","Maximum recorded during transfer"))
+        body.append("</div>")
+    return "".join(body)+"</section>"
+
+
+def target_table(rows,cfg):
+    d,targets,_,_=assess(rows,cfg)
+    body=['<section><h2>Latency and packet loss by destination</h2><div class="scroll"><table><thead><tr><th>Destination</th><th>Median RTT</th><th>p95 RTT</th><th>Elevated ≥ '+esc(d["latency"])+' ms</th><th>Loss events</th><th>Peak loss</th><th>Valid RTT</th></tr></thead><tbody>']
+    for name,v in targets.items():
+        cells=[esc(name),number(v["median"])+" ms",number(v["p95"])+" ms",f'{v["high"]}/{v["valid"]}',f'{v["events"]}/{v["loss_n"]}',number(v["peak"])+"%",f'{v["valid"]}/{v["n"]}']
+        body.append("<tr>"+"".join(f"<td>{c}</td>" for c in cells)+"</tr>")
+    return "".join(body)+"</tbody></table></div></section>"
+
+
+def page(title,body):
     return """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{font:15px system-ui;max-width:1100px;margin:auto;padding:1.5rem;color:#142438;background:#f6f8fb}a{color:#1456a0}h1{font-size:2rem}section,figure{background:white;padding:1rem;margin:1rem 0;border:1px solid #d8e0e8;border-radius:8px}svg{width:100%;max-height:260px}svg circle{fill:#2464ad}svg text{font-size:12px;fill:#42536b}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.4rem;border-bottom:1px solid #ddd}.scroll{overflow:auto}li{margin:.4rem 0}</style>""" + f"<title>{esc(title)}</title><h1>{esc(title)}</h1>"+body+"</html>"
+<style>
+:root{color-scheme:light dark;--bg:#f1f5f9;--panel:#fff;--text:#152438;--muted:#526478;--border:#d9e2ec;--blue:#1766a5;--bad:#b91c1c;--good:#087747;--warnbg:#fff2ef;--grid:#dfe7ef}
+@media(prefers-color-scheme:dark){:root{--bg:#101722;--panel:#182433;--text:#e6edf6;--muted:#a9b8ca;--border:#344458;--blue:#80bfff;--bad:#ff9990;--good:#68d6a3;--warnbg:#352427;--grid:#36465a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}header{background:var(--panel);border-bottom:1px solid var(--border)}.top,main{max-width:1440px;margin:auto;padding:1rem 2rem}.top{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}.brand{font-size:1.3rem;font-weight:800;letter-spacing:-.04em}.brand span{color:var(--blue)}nav,.links{display:flex;gap:1rem;flex-wrap:wrap}a{color:var(--blue);text-underline-offset:3px}h1{font-size:clamp(1.55rem,3vw,2.3rem);letter-spacing:-.035em;margin:.8rem 0}h2{font-size:1.15rem;margin:0 0 .6rem}h3{font-size:1rem}p{margin:.4rem 0 .8rem}.muted,small{color:var(--muted)}.eyebrow{font-size:.7rem;letter-spacing:.09em;font-weight:750;color:var(--muted);margin-bottom:.5rem}section,details,.kpi,figure{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:1rem;margin:1rem 0}.status.degraded{background:var(--warnbg);border-left:5px solid var(--bad)}.status h2{font-size:1.5rem}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px}.kpi{margin:0;display:flex;flex-direction:column;gap:.3rem}.kpi span{font-size:.83rem;color:var(--muted)}.kpi strong{font-size:clamp(1.4rem,3vw,2rem);letter-spacing:-.035em;font-variant-numeric:tabular-nums}.kpi.bad strong{color:var(--bad)}.kpi.good strong{color:var(--good)}.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:12px}figure{margin:0;padding:.8rem;min-width:0}figcaption{font-weight:650}figcaption small{display:block;font-weight:400}svg{width:100%;display:block;overflow:visible}svg text{font-size:11px;fill:var(--muted)}.gridline{stroke:var(--grid);fill:none}.threshold{stroke:var(--bad);stroke-dasharray:5 4;fill:none}.sample{fill:var(--blue);opacity:.8}.alert{fill:var(--bad)}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{text-align:left;padding:.55rem;border-bottom:1px solid var(--border);white-space:nowrap}th{color:var(--muted);font-size:.78rem}.scroll{overflow:auto}summary{cursor:pointer;font-weight:700}li{margin:.35rem 0}.archive a{font-weight:650}footer{padding:1rem 0;color:var(--muted);font-size:.8rem}@media(max-width:600px){main,.top{padding:.8rem}}
+</style>""" + f"<title>{esc(title)}</title><header><div class='top'><div class='brand'>WAN<span>checker</span></div><nav><a href='index.html'>Overview &amp; archive</a><a href='https://github.com/ebosnic/wanchecker'>Source code</a></nav></div></header><main><h1>{esc(title)}</h1>"+body+"<footer>WANchecker · Independent GNU/Linux network diagnostics · No third-party analytics</footer></main></html>"
 
 
-def dashboard(path, cfg, dest):
-    tz = ZoneInfo(cfg["timezone"])
-    by_day = defaultdict(list)
-    for row in records(path, cfg):
-        by_day[datetime.fromtimestamp(row["timestamp"], tz).date()].append(row)
-    index = []
-    days = sorted(by_day, reverse=True)
+def dashboard(path,cfg,dest):
+    tz=ZoneInfo(cfg["timezone"])
+    by_day=defaultdict(list)
+    for row in records(path,cfg):
+        by_day[datetime.fromtimestamp(row["timestamp"],tz).date()].append(row)
+    days=sorted(by_day,reverse=True)
+    archive=[]
+    d=diagnostic_config(cfg)
+    all_rows=[r for day in days for r in by_day[day]]
     for day in days:
-        rows = sorted(by_day[day], key=lambda r:r["timestamp"])
-        start = int(datetime.combine(day, datetime.min.time(), tzinfo=tz).timestamp())
-        end = int(datetime.combine(day+timedelta(days=1), datetime.min.time(), tzinfo=tz).timestamp())
-        name = day.isoformat()
-        csv = csv_text(rows, tz)
-        atomic(dest/f"{name}.csv", csv)
-        atomic(dest/f"{name}.csv.sha256", hashlib.sha256(csv.encode()).hexdigest()+"  "+name+".csv\n")
-        sections = ["<p><a href='index.html'>All dates</a> · "
-                    f"<a href='{name}.csv'>CSV</a> · <a href='{name}.csv.sha256'>SHA-256</a></p>",
-                    "<p>Dots are observed samples, not interpolated estimates. Missing data is not proof of an outage. ICMP is not proof of fault location.</p>",
-                    "<section>"+"<br>".join(map(esc, summary(rows)))+"</section>"]
-        for kind, metrics in (("ping", (("rtt_ms","RTT (ms)",None),("loss_pct","Loss (%)",100))),
-                              ("https", (("dns_s","DNS cumulative (s)",None),("tcp_s","TCP cumulative (s)",None),("tls_s","TLS cumulative (s)",None),("total_s","Total (s)",None))),
-                              ("speed", (("download_mbps","Download (Mbps)",None),("upload_mbps","Upload (Mbps)",None)))):
-            for target in sorted({r["target"] for r in rows if r["kind"] == kind}):
-                group = [r for r in rows if r["kind"]==kind and r["target"]==target]
-                sections.append(f"<section><h2>{esc(target)}</h2>")
-                sections.extend(chart(group, key, label, start, end, tz, scale) for key,label,scale in metrics)
-                sections.append("</section>")
-        sections.append("<h2>Every retained observation (allowlisted targets)</h2><div class='scroll'><table><thead><tr>"+
+        rows=sorted(by_day[day],key=lambda r:r["timestamp"])
+        start=int(datetime.combine(day,datetime.min.time(),tzinfo=tz).timestamp())
+        end=int(datetime.combine(day+timedelta(days=1),datetime.min.time(),tzinfo=tz).timestamp())
+        name=day.isoformat()
+        csv=csv_text(rows,tz)
+        atomic(dest/f"{name}.csv",csv)
+        atomic(dest/f"{name}.csv.sha256",hashlib.sha256(csv.encode()).hexdigest()+"  "+name+".csv\n")
+        sections=[f'<div class="links"><a href="index.html">All dates</a><a href="{name}.csv">Download CSV</a><a href="{name}.csv.sha256">SHA-256</a></div>',
+                  f'<p class="muted">Local day · {esc(cfg["timezone"])} · Last observation {esc(stamp(rows[-1]["timestamp"],tz))}</p>',
+                  diagnosis(rows,cfg),throughput(rows,cfg),target_table(rows,cfg),
+                  '<h2>Observed time series</h2><p class="muted">Red indicates a diagnostic threshold breach or nonzero loss. No interpolation. Blank periods are not proof of outages.</p>']
+        for kind,metrics in (
+            ("ping",(("rtt_ms","RTT (ms)",None,d["latency"]),("loss_pct","Packet loss (%)",100,None))),
+            ("speed",(("download_mbps","Download (Mbps)",None,d["dl"]),("upload_mbps","Upload (Mbps)",None,d["ul"]))),
+            ("https",(("dns_s","DNS cumulative (s)",None,None),("tcp_s","TCP cumulative (s)",None,None),("tls_s","TLS cumulative (s)",None,None),("total_s","Total (s)",None,None)))):
+            for target in sorted({r["target"] for r in rows if r["kind"]==kind}):
+                group=[r for r in rows if r["kind"]==kind and r["target"]==target]
+                sections.append(f'<section><h2>{esc(target)}</h2><div class="charts">')
+                sections.extend(chart(group,key,label,start,end,tz,scale,threshold) for key,label,scale,threshold in metrics)
+                sections.append("</div></section>")
+        sections.append("<details><summary>Raw observations (allowlisted fields)</summary><div class='scroll'><table><thead><tr>"+
                         "".join(f"<th>{esc(k)}</th>" for k in FIELDS)+"</tr></thead><tbody>")
         for r in rows:
-            row = {**r, "timestamp":stamp(r["timestamp"],tz)}
+            row={**r,"timestamp":stamp(r["timestamp"],tz)}
             sections.append("<tr>"+"".join(f"<td>{esc(row.get(k,''))}</td>" for k in FIELDS)+"</tr>")
-        sections.append("</tbody></table></div>")
-        atomic(dest/f"{name}.html", page("WANchecker · "+name, "".join(sections)))
-        index.append(f"<li><a href='{name}.html'>{name}</a> — {len(rows)} observations</li>")
-    # No raw SQLite, URLs, credentials, result tokens or error strings are published.
-    body = ("<p>Independent diagnostic history. All dates use "+esc(cfg["timezone"])+
-            ". This is not a certified regulatory test. Historical Ookla is supplementary.</p>"
-            f"<p>{len(days)} days · {sum(map(len,by_day.values()))} observations</p><ul>"+
-            "".join(index)+"</ul>")
-    atomic(dest/"index.html", page("WANchecker · Measurement history",body))
+        sections.append("</tbody></table></div></details>")
+        atomic(dest/f"{name}.html",page("Connection diagnostics · "+name,"".join(sections)))
+        _,targets,speeds,flags=assess(rows,cfg)
+        high=sum(v["high"] for v in targets.values())
+        loss=sum(v["events"] for v in targets.values())
+        archive.append(f'<tr><td><a href="{name}.html">{name}</a></td><td>{"Threshold breach" if flags else "No breach observed"}</td><td>{high}</td><td>{loss}</td><td>{len(rows)}</td><td><a href="{name}.csv">CSV</a> · <a href="{name}.csv.sha256">SHA-256</a></td></tr>')
+    now=int(time.time())
+    recent=[r for r in all_rows if now-86400<=r["timestamp"]<=now]
+    last=max((r["timestamp"] for r in all_rows),default=None)
+    body=(f'<p class="muted">Generated {esc(stamp(now,tz))} · Last observation {esc(stamp(last,tz) if last is not None else "none")} · {len(days)} retained dates</p>'
+          +'<div class="eyebrow">LAST 24 HOURS</div>'+diagnosis(recent,cfg)+target_table(recent,cfg)
+          +'<h2>All retained throughput measurements</h2>'+throughput(all_rows,cfg)
+          +'<section class="archive"><h2>Daily evidence archive</h2><p class="muted">Elevated and loss counts are destination-level observations, not unique outages.</p><div class="scroll"><table><thead><tr><th>Date</th><th>Assessment</th><th>Elevated RTT</th><th>Loss events</th><th>Observations</th><th>Evidence</th></tr></thead><tbody>'
+          +"".join(archive)+"</tbody></table></div></section>")
+    atomic(dest/"index.html",page("Internet connection quality",body))
 
 
 def main():
