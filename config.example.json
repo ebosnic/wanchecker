@@ -1,0 +1,10 @@
+{
+  "timezone": "Europe/Sarajevo",
+  "ping_targets": {
+    "1.1.1.1": "Cloudflare",
+    "8.8.8.8": "Google"
+  },
+  "https_targets": {
+    "https://nettest.rak.ba/": "RAK website"
+  }
+}
