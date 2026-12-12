@@ -69,6 +69,35 @@ class HistoryTest(unittest.TestCase):
                           ZoneInfo("UTC"))
         self.assertIn("'=1+1", data)
 
+    def test_diagnostic_breach_and_missing_throughput(self):
+        cfg={"diagnostics":{"gateway_label":"Gateway","isp_hop_label":"ISP",
+                            "reference_upload_mbps":.7,"reference_download_mbps":7}}
+        rows=[
+            {"timestamp":1,"kind":"ping","target":"Gateway","rtt_ms":.5,"loss_pct":0},
+            {"timestamp":1,"kind":"ping","target":"ISP","rtt_ms":160,"loss_pct":0},
+            {"timestamp":2,"kind":"speed","target":"Ookla (supplementary)","rc":0,
+             "download_mbps":8.7,"upload_mbps":.53},
+            {"timestamp":3,"kind":"speed","target":"Ookla (supplementary)","rc":1},
+        ]
+        _,targets,speeds,flags=w.assess(rows,cfg)
+        self.assertTrue(flags)
+        self.assertEqual(targets["ISP"]["high"],1)
+        s=speeds["Ookla (supplementary)"]
+        self.assertEqual(s["attempts"],2)
+        self.assertEqual(s["valid"],1)
+        self.assertEqual(s["upload_mbps"]["below"],1)
+        self.assertEqual(s["upload_mbps"]["median"],.53)
+        self.assertIn("Connection degradation observed",w.diagnosis(rows,cfg))
+        self.assertIn("1/1 below 0.7 Mbps",w.throughput(rows,cfg))
+        self.assertIn("Insufficient measurement data",w.diagnosis([],cfg))
+
+    def test_chart_does_not_bridge_long_gap(self):
+        rows=[{"timestamp":t,"rtt_ms":v} for t,v in [(0,20),(600,160),(2400,40)]]
+        svg=w.chart(rows,"rtt_ms","Latency",0,3600,ZoneInfo("UTC"),None,100)
+        self.assertEqual(svg.count('class="trace"'),1)
+        self.assertEqual(svg.count('class="alert"'),1)
+        self.assertIn('class="threshold"',svg)
+
 
 if __name__ == "__main__":
     unittest.main()
