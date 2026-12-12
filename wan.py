@@ -64,14 +64,14 @@ def graph(values, start):
     # Each column is one hour. Explicit missing values; no fabricated zeroes.
     peak = max((v for v in values if v is not None), default=0)
     step = max(25, math.ceil(peak/200)*25)
-    out = [f"{'ms':>4} |" + "  "*24]
+    out = ["  ms |" + " "*72]
     for level in range(8, 0, -1):
         out.append(f"{level*step:4} |" + "".join(
-            "##" if v is not None and v >= level*step else "  " for v in values))
-    out.append("   0 +" + "--"*24)
-    out.append("      " + "".join("??" if v is None else ".." for v in values))
-    out.append("      " + "".join(datetime.fromtimestamp(start+i*3600,old.TZ).strftime("%H") for i in range(24)))
-    out.append("      Sat (lokalno); ?? = nema RTT uzorka")
+            " # " if v is not None and v >= level*step else " . " if v is not None and v > (level-1)*step else "   " for v in values).rstrip())
+    out.append("   0 +" + "-"*72)
+    out.append("      " + "".join(" ? " if v is None else "   " for v in values).rstrip())
+    out.append(" sat  " + "".join(datetime.fromtimestamp(start+i*3600,old.TZ).strftime("%H")+" " for i in range(24)).rstrip())
+    out.append("# = puni korak; . = djelimicni; ? = nema RTT uzorka")
     return out
 
 def rak_url(url):
@@ -132,7 +132,7 @@ def report_data(end):
         "AHITARD | DNEVNI WAN IZVJESTAJ",
         "Period: " + datetime.fromtimestamp(start,old.TZ).strftime("%d.%m.%Y %H:%M %Z") + " - " + datetime.fromtimestamp(end,old.TZ).strftime("%d.%m.%Y %H:%M %Z"),
         cfg.get("subscriber_reference",""),
-        f"ICMP/HTTPS ciklusi: {len(rows)} (plan: 144 / 24h)",
+        f"ICMP/HTTPS ciklusi: {len(rows)} (novi raspored: svakih 10 min)",
         "",
         "ODREDISTE       p50 ms   p95 ms  >=100ms   GUBITAK",
     ]
@@ -143,12 +143,14 @@ def report_data(end):
         events=sum(v>0 for v in loss)
         total=sum(v==100 for v in loss)
         median=statistics.median(rtt) if rtt else None
-        lines.append(f"{label:14} {fmt(median):>7} {fmt(p95(rtt)):>8} {str(high)+'/'+str(len(rtt)):>9} {fmt(statistics.mean(loss) if loss else None):>7}%")
+        lines.append(f"{label:14} {fmt(median):>7} {fmt(p95(rtt)):>8} {(str(high)+"/"+str(len(rtt)) if rtt else "N/A"):>9} {fmt(statistics.mean(loss) if loss else None):>7}%")
         if events:
-            findings.append(f"{label}: gubitak u {events}/{len(loss)} ciklusa; najgori {max(loss):g}%; bez odgovora {total}.")
+            findings.append(f"{label}: gubitak u {events}/{len(loss)} ciklusa; najgori {max(loss):.2f}%; bez odgovora {total}.")
         if high:
             findings.append(f"{label}: RTT >=100 ms u {high}/{len(rtt)} validnih ciklusa.")
-        if len(loss)<len(rows):
+        if not loss and not rtt:
+            findings.append(f"{label}: nema historijskih uzoraka u periodu.")
+        elif len(loss)<len(rows):
             findings.append(f"{label}: nedostaje {len(rows)-len(loss)} ICMP uzoraka.")
     for url in old.URLS:
         checks=[d.get("https",{}).get(url) for _,d in rows]
@@ -172,7 +174,9 @@ def report_data(end):
         lines += ["Nema validnog RAK mjerenja u ovom periodu.",f"Pokusaji: {len(rak_rows)}; bez automatskog ponavljanja."]
     lines += ["","UOCENA ODSTUPANJA",*(findings or ["Nema uocenih odstupanja u dostupnim uzorcima."]),"","WAN RTT - satne medijane"]
     for target in ("31.176.208.1","lg.de.introserv.com","lg.uk.introserv.com"):
-        lines += ["",TARGETS[target],*graph(hourly(rows,target,start),start)]
+        vals = hourly(rows,target,start)
+        if any(v is not None for v in vals):
+            lines += ["",TARGETS[target],*graph(vals,start)]
     lines += ["","Molimo provjeru DSL profila, pristupnog cvora i agregacijskog uplinka.","Ne mijenjati konfiguraciju rutera bez prethodnog dogovora.","ICMP nije dokaz lokacije kvara. Izostali uzorci nisu prekid.","Detalji: CSV i SHA-256; historijska Ookla mjerenja nisu RAK."]
     if cfg.get("dashboard_url"):
         lines += ["Pregled: "+cfg["dashboard_url"]]
@@ -221,7 +225,10 @@ if __name__ == "__main__":
     cmd=sys.argv[1]
     if cmd=="probe":
         probe()
-        dashboard()
+        try:
+            dashboard()
+        except OSError as e:
+            print(f"Dashboard generation failed: {e}", file=sys.stderr)
     elif cmd in ("speed","rak"):
         rak()
     elif cmd=="report":
