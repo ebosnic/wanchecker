@@ -1,0 +1,8 @@
+[Unit]
+Description=WANchecker independent WAN diagnostics
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/wanchecker/wanchecker.py probe
+ExecStartPost=/usr/bin/python3 %h/.local/share/wanchecker/wanchecker.py dashboard
+UMask=0077
+TimeoutStartSec=8min
