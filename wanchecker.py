@@ -248,10 +248,16 @@ def chart(rows, metric, label, start, end, tz, scale=None, threshold=None):
         parts.append(f'<path class="gridline" d="M60 {y(v):.2f}H740"/><text x="52" y="{y(v)+4:.2f}" text-anchor="end">{v:.3g}</text>')
     for i in range(7):
         t=start+(end-start)*i/6
-        tick="24:00" if i==6 else datetime.fromtimestamp(t,tz).strftime("%H:%M")
+        tick="24:00" if i==6 and datetime.fromtimestamp(t,tz).strftime("%H:%M:%S")=="00:00:00" else datetime.fromtimestamp(t,tz).strftime("%H:%M")
         parts.append(f'<path class="gridline" d="M{x(t):.2f} 26V166"/><text x="{x(t):.2f}" y="189" text-anchor="middle">{tick}</text>')
     if threshold is not None and threshold<=top:
         parts.append(f'<path class="threshold" d="M60 {y(threshold):.2f}H740"/>')
+    # Connect consecutive observations only when their spacing is compatible
+    # with the ten-minute probe schedule; leave longer gaps visible.
+    if metric not in ("download_mbps","upload_mbps","loss_pct"):
+        for (t1,v1),(t2,v2) in zip(values,values[1:]):
+            if 0 < t2-t1 <= 900:
+                parts.append(f'<path class="trace" d="M{x(t1):.2f} {y(v1):.2f}L{x(t2):.2f} {y(v2):.2f}"/>')
     for ts,v in values:
         alert=(metric=="loss_pct" and v>0 or threshold is not None and
                (v<threshold if metric in ("download_mbps","upload_mbps") else v>=threshold))
@@ -389,7 +395,7 @@ def page(title,body):
 <style>
 :root{color-scheme:light dark;--bg:#f1f5f9;--panel:#fff;--text:#152438;--muted:#526478;--border:#d9e2ec;--blue:#1766a5;--bad:#b91c1c;--good:#087747;--warnbg:#fff2ef;--grid:#dfe7ef}
 @media(prefers-color-scheme:dark){:root{--bg:#101722;--panel:#182433;--text:#e6edf6;--muted:#a9b8ca;--border:#344458;--blue:#80bfff;--bad:#ff9990;--good:#68d6a3;--warnbg:#352427;--grid:#36465a}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}header{background:var(--panel);border-bottom:1px solid var(--border)}.top,main{max-width:1440px;margin:auto;padding:1rem 2rem}.top{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}.brand{font-size:1.3rem;font-weight:800;letter-spacing:-.04em}.brand span{color:var(--blue)}nav,.links{display:flex;gap:1rem;flex-wrap:wrap}a{color:var(--blue);text-underline-offset:3px}h1{font-size:clamp(1.55rem,3vw,2.3rem);letter-spacing:-.035em;margin:.8rem 0}h2{font-size:1.15rem;margin:0 0 .6rem}h3{font-size:1rem}p{margin:.4rem 0 .8rem}.muted,small{color:var(--muted)}.eyebrow{font-size:.7rem;letter-spacing:.09em;font-weight:750;color:var(--muted);margin-bottom:.5rem}section,details,.kpi,figure{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:1rem;margin:1rem 0}.status.degraded{background:var(--warnbg);border-left:5px solid var(--bad)}.status h2{font-size:1.5rem}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px}.kpi{margin:0;display:flex;flex-direction:column;gap:.3rem}.kpi span{font-size:.83rem;color:var(--muted)}.kpi strong{font-size:clamp(1.4rem,3vw,2rem);letter-spacing:-.035em;font-variant-numeric:tabular-nums}.kpi.bad strong{color:var(--bad)}.kpi.good strong{color:var(--good)}.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:12px}figure{margin:0;padding:.8rem;min-width:0}figcaption{font-weight:650}figcaption small{display:block;font-weight:400}svg{width:100%;display:block;overflow:visible}svg text{font-size:11px;fill:var(--muted)}.gridline{stroke:var(--grid);fill:none}.threshold{stroke:var(--bad);stroke-dasharray:5 4;fill:none}.sample{fill:var(--blue);opacity:.8}.alert{fill:var(--bad)}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{text-align:left;padding:.55rem;border-bottom:1px solid var(--border);white-space:nowrap}th{color:var(--muted);font-size:.78rem}.scroll{overflow:auto}summary{cursor:pointer;font-weight:700}li{margin:.35rem 0}.archive a{font-weight:650}footer{padding:1rem 0;color:var(--muted);font-size:.8rem}@media(max-width:600px){main,.top{padding:.8rem}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}header{background:var(--panel);border-bottom:1px solid var(--border)}.top,main{max-width:1440px;margin:auto;padding:1rem 2rem}.top{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}.brand{font-size:1.3rem;font-weight:800;letter-spacing:-.04em}.brand span{color:var(--blue)}nav,.links{display:flex;gap:1rem;flex-wrap:wrap}a{color:var(--blue);text-underline-offset:3px}h1{font-size:clamp(1.55rem,3vw,2.3rem);letter-spacing:-.035em;margin:.8rem 0}h2{font-size:1.15rem;margin:0 0 .6rem}h3{font-size:1rem}p{margin:.4rem 0 .8rem}.muted,small{color:var(--muted)}.eyebrow{font-size:.7rem;letter-spacing:.09em;font-weight:750;color:var(--muted);margin-bottom:.5rem}section,details,.kpi,figure{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:1rem;margin:1rem 0}.status.degraded{background:var(--warnbg);border-left:5px solid var(--bad)}.status h2{font-size:1.5rem}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px}.kpi{margin:0;display:flex;flex-direction:column;gap:.3rem}.kpi span{font-size:.83rem;color:var(--muted)}.kpi strong{font-size:clamp(1.4rem,3vw,2rem);letter-spacing:-.035em;font-variant-numeric:tabular-nums}.kpi.bad strong{color:var(--bad)}.kpi.good strong{color:var(--good)}.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:12px}figure{margin:0;padding:.8rem;min-width:0}figcaption{font-weight:650}figcaption small{display:block;font-weight:400}svg{width:100%;display:block;overflow:visible}svg text{font-size:11px;fill:var(--muted)}.gridline{stroke:var(--grid);fill:none}.threshold{stroke:var(--bad);stroke-dasharray:5 4;fill:none}.trace{stroke:var(--blue);stroke-width:1.1;fill:none;opacity:.45}.sample{fill:var(--blue);opacity:.8}.alert{fill:var(--bad)}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{text-align:left;padding:.55rem;border-bottom:1px solid var(--border);white-space:nowrap}th{color:var(--muted);font-size:.78rem}.scroll{overflow:auto}summary{cursor:pointer;font-weight:700}li{margin:.35rem 0}.archive a{font-weight:650}footer{padding:1rem 0;color:var(--muted);font-size:.8rem}@media(max-width:600px){main,.top{padding:.8rem}}
 </style>""" + f"<title>{esc(title)}</title><header><div class='top'><div class='brand'>WAN<span>checker</span></div><nav><a href='index.html'>Overview &amp; archive</a><a href='https://github.com/ebosnic/wanchecker'>Source code</a></nav></div></header><main><h1>{esc(title)}</h1>"+body+"<footer>WANchecker · Independent GNU/Linux network diagnostics · No third-party analytics</footer></main></html>"
 
 
@@ -413,7 +419,7 @@ def dashboard(path,cfg,dest):
         sections=[f'<div class="links"><a href="index.html">All dates</a><a href="{name}.csv">Download CSV</a><a href="{name}.csv.sha256">SHA-256</a></div>',
                   f'<p class="muted">Local day · {esc(cfg["timezone"])} · Last observation {esc(stamp(rows[-1]["timestamp"],tz))}</p>',
                   diagnosis(rows,cfg),throughput(rows,cfg),target_table(rows,cfg),
-                  '<h2>Observed time series</h2><p class="muted">Red indicates a diagnostic threshold breach or nonzero loss. No interpolation. Blank periods are not proof of outages.</p>']
+                  '<h2>Observed time series</h2><p class="muted">Red indicates a diagnostic threshold breach or nonzero loss. Lines guide the eye between nearby observations; no additional samples are inferred. Blank periods are not proof of outages.</p>']
         for kind,metrics in (
             ("ping",(("rtt_ms","RTT (ms)",None,d["latency"]),("loss_pct","Packet loss (%)",100,None))),
             ("speed",(("download_mbps","Download (Mbps)",None,d["dl"]),("upload_mbps","Upload (Mbps)",None,d["ul"]))),
@@ -421,7 +427,7 @@ def dashboard(path,cfg,dest):
             for target in sorted({r["target"] for r in rows if r["kind"]==kind}):
                 group=[r for r in rows if r["kind"]==kind and r["target"]==target]
                 sections.append(f'<section><h2>{esc(target)}</h2><div class="charts">')
-                sections.extend(chart(group,key,label,start,end,tz,scale,threshold) for key,label,scale,threshold in metrics)
+                sections.extend(chart(group,key,label,start,end,tz,scale,5 if kind=="ping" and key=="rtt_ms" and target==d["gateway"] else threshold) for key,label,scale,threshold in metrics)
                 sections.append("</div></section>")
         sections.append("<details><summary>Raw observations (allowlisted fields)</summary><div class='scroll'><table><thead><tr>"+
                         "".join(f"<th>{esc(k)}</th>" for k in FIELDS)+"</tr></thead><tbody>")
@@ -433,13 +439,18 @@ def dashboard(path,cfg,dest):
         _,targets,speeds,flags=assess(rows,cfg)
         high=sum(v["high"] for v in targets.values())
         loss=sum(v["events"] for v in targets.values())
-        archive.append(f'<tr><td><a href="{name}.html">{name}</a></td><td>{"Threshold breach" if flags else "No breach observed"}</td><td>{high}</td><td>{loss}</td><td>{len(rows)}</td><td><a href="{name}.csv">CSV</a> · <a href="{name}.csv.sha256">SHA-256</a></td></tr>')
+        archive.append(f'<tr><td><a href="{name}.html">{name}</a></td><td>{"Threshold breach" if flags else "See available samples"}</td><td>{high}</td><td>{loss}</td><td>{len(rows)}</td><td><a href="{name}.csv">CSV</a> · <a href="{name}.csv.sha256">SHA-256</a></td></tr>')
     now=int(time.time())
     recent=[r for r in all_rows if now-86400<=r["timestamp"]<=now]
     last=max((r["timestamp"] for r in all_rows),default=None)
+    recent_charts=[]
+    for target in [d["isp"], *[k for k in cfg["ping_targets"].values() if k not in (d["gateway"],d["isp"])]]:
+        group=[r for r in recent if r["kind"]=="ping" and r["target"]==target]
+        if group:
+            recent_charts.append(chart(group,"rtt_ms",target+" · RTT (ms)",now-86400,now,tz,None,d["latency"]))
     body=(f'<p class="muted">Generated {esc(stamp(now,tz))} · Last observation {esc(stamp(last,tz) if last is not None else "none")} · {len(days)} retained dates</p>'
           +'<div class="eyebrow">LAST 24 HOURS</div>'+diagnosis(recent,cfg)+target_table(recent,cfg)
-          +'<h2>All retained throughput measurements</h2>'+throughput(all_rows,cfg)
+          +'<h2>All retained throughput measurements</h2>'+throughput(all_rows,cfg)+'<h2>Recent external latency</h2><div class="charts">'+''.join(recent_charts)+'</div>'
           +'<section class="archive"><h2>Daily evidence archive</h2><p class="muted">Elevated and loss counts are destination-level observations, not unique outages.</p><div class="scroll"><table><thead><tr><th>Date</th><th>Assessment</th><th>Elevated RTT</th><th>Loss events</th><th>Observations</th><th>Evidence</th></tr></thead><tbody>'
           +"".join(archive)+"</tbody></table></div></section>")
     atomic(dest/"index.html",page("Internet connection quality",body))
